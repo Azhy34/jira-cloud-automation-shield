@@ -11,6 +11,11 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+try:
+    from observability.redaction import sanitize
+except ImportError:
+    sanitize = lambda obj, **_: obj  # noqa: E731
+
 # Log next to the package (or JIRA_TRACE_LOG_DIR), not in whatever directory the process started from
 log_dir = Path(os.getenv("JIRA_TRACE_LOG_DIR") or Path(__file__).resolve().parent.parent / "logs")
 log_dir.mkdir(parents=True, exist_ok=True)
@@ -57,5 +62,6 @@ class JiraTracer:
             "success": 200 <= status_code < 300,
             "error": error
         }
-        logger.info(json.dumps(log_entry))
-        return log_entry
+        safe_entry = sanitize(log_entry, max_str=4000)
+        logger.info(json.dumps(safe_entry, ensure_ascii=False))
+        return safe_entry

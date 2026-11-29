@@ -56,13 +56,13 @@
     "tier": "Tier 1: Read & Discovery"
   },
   {
-    "name": "7. CreateMeta Introspection (GET /rest/api/3/issue/createmeta)",
+    "name": "7. CreateMeta Introspection (GET /rest/api/3/issue/createmeta/{project}/issuetypes)",
     "method": "GET",
-    "url": "https://your-domain.atlassian.net/rest/api/3/issue/createmeta",
+    "url": "https://your-domain.atlassian.net/rest/api/3/issue/createmeta/KAN/issuetypes",
     "status_code": 200,
     "latency_ms": 697.74,
     "success": true,
-    "note": "Introspects required custom fields before issue creation to prevent 400 Bad Request",
+    "note": "Migrated from deprecated /rest/api/3/issue/createmeta to per-project issuetypes + fields endpoints (cached 10m)",
     "tier": "Tier 1: Read & Discovery"
   },
   {
@@ -92,7 +92,27 @@
     "status_code": 201,
     "latency_ms": 789.32,
     "success": true,
-    "note": "Injects correlation TraceID comment into Jira work item for compliance auditing",
+    "note": "Injects correlation TraceID or collaboration comment into Jira work item (ADF)",
+    "tier": "Tier 2: Guarded Safe Mutations"
+  },
+  {
+    "name": "11. Read Issue Comments (GET /rest/api/3/issue/{key}/comment)",
+    "method": "GET",
+    "url": "https://your-domain.atlassian.net/rest/api/3/issue/{key}/comment",
+    "status_code": 200,
+    "latency_ms": 410.0,
+    "success": true,
+    "note": "Reads discussion comments on a work item (synced with Collaborate on work items in Jira)",
+    "tier": "Tier 1: Read & Discovery"
+  },
+  {
+    "name": "12. Update Work Item (PUT /rest/api/3/issue/{key})",
+    "method": "PUT",
+    "url": "https://your-domain.atlassian.net/rest/api/3/issue/{key}",
+    "status_code": 204,
+    "latency_ms": 620.0,
+    "success": true,
+    "note": "Updates summary, ADF description, or labels on an existing work item (synced with Update work items in Jira)",
     "tier": "Tier 2: Guarded Safe Mutations"
   }
 ]

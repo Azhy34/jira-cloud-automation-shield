@@ -30,8 +30,11 @@ OPERATION_TIERS: Dict[str, Tier] = {
     "search_jira_issues": Tier.T1_READ,
     "check_duplicate_issues": Tier.T1_READ,
     "get_required_fields_meta": Tier.T1_READ,
+    "get_jira_comments": Tier.T1_READ,
     "request_restricted_operation": Tier.T1_READ,
     "create_jira_issue": Tier.T2_GUARDED,
+    "update_jira_issue": Tier.T2_GUARDED,
+    "add_jira_comment": Tier.T2_GUARDED,
     "move_jira_issue_status": Tier.T2_GUARDED,
     "link_jira_issues": Tier.T2_GUARDED,
     # Never exposed as tools — registered so that requests for them get a deterministic answer

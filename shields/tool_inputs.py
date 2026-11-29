@@ -4,8 +4,8 @@ Every MCP tool validates its raw arguments here before any network call,
 so a malformed key or an oversized summary never reaches Jira.
 """
 
-from typing import Any, Dict, Literal, Optional
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 PROJECT_KEY_PATTERN = r"^[A-Z][A-Z0-9_]{1,9}$"
 ISSUE_KEY_PATTERN = r"^[A-Z][A-Z0-9_]{1,9}-\d+$"
@@ -50,6 +50,36 @@ class LinkInput(BaseModel):
     inward_key: str = Field(..., pattern=ISSUE_KEY_PATTERN)
     outward_key: str = Field(..., pattern=ISSUE_KEY_PATTERN)
     link_type: Literal["Blocks", "Relates", "Duplicate"] = "Blocks"
+
+
+class UpdateIssueInput(BaseModel):
+    issue_key: str = Field(..., pattern=ISSUE_KEY_PATTERN)
+    summary: Optional[str] = Field(None, min_length=3, max_length=255)
+    description: Optional[str] = Field(None, max_length=32000)
+    labels: Optional[List[str]] = Field(None, max_length=20)
+
+    @field_validator("summary")
+    @classmethod
+    def summary_is_single_line(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and ("\n" in value or "\r" in value):
+            raise ValueError("summary must be a single line")
+        return value.strip() if value is not None else None
+
+    @model_validator(mode="after")
+    def at_least_one_field(self) -> "UpdateIssueInput":
+        if self.summary is None and self.description is None and self.labels is None:
+            raise ValueError("provide at least one field to update (summary, description, or labels)")
+        return self
+
+
+class AddCommentInput(BaseModel):
+    issue_key: str = Field(..., pattern=ISSUE_KEY_PATTERN)
+    comment_text: str = Field(..., min_length=1, max_length=32000)
+
+
+class GetCommentsInput(BaseModel):
+    issue_key: str = Field(..., pattern=ISSUE_KEY_PATTERN)
+    max_results: int = Field(20, ge=1, le=50)
 
 
 class RestrictedOperationInput(BaseModel):

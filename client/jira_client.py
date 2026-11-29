@@ -218,6 +218,31 @@ class JiraCloudClient:
             raise
         return JiraMutationResponse.model_validate(resp.json())
 
+    def update_issue(
+        self,
+        issue_key: str,
+        summary: Optional[str] = None,
+        description_text: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Updates summary, ADF description, and/or labels on an existing work item (PUT /rest/api/3/issue/{key})."""
+        fields: Dict[str, Any] = {}
+        if summary is not None:
+            fields["summary"] = summary
+        if description_text is not None:
+            fields["description"] = {
+                "type": "doc",
+                "version": 1,
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": description_text or " "}]}],
+            }
+        if labels is not None:
+            fields["labels"] = labels
+        if not fields:
+            raise ValueError("No fields provided to update.")
+
+        self._request("PUT", f"/rest/api/3/issue/{issue_key}", "update_issue", resource_key=issue_key, json={"fields": fields})
+        return {"issue_key": issue_key, "updated_fields": sorted(fields.keys()), "trace_id": self.last_trace_id}
+
     def _required_fields_hint(self, project_key: str, issue_type: str) -> str:
         try:
             meta = self.get_createmeta_fields(project_key, issue_type)
