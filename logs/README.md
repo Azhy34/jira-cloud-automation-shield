@@ -8,7 +8,7 @@
 
 This directory demonstrates the runtime observability and audit contract enforced by the **Two-Layer Pydantic Shield** and **JiraTracer** (`shields/tracer.py`).
 
-Every outbound request from the FastMCP gateway, CLI controller, and client is captured as an atomic, append-only JSON Lines event without storing any sensitive tokens or customer PII.
+Every outbound request from the MCP SDK gateway, CLI controller, and client is captured as an atomic, append-only JSON Lines event without storing any sensitive tokens or customer PII.
 
 * **Curated Verification Log:** [`sample_execution_trace.jsonl`](sample_execution_trace.jsonl)
 * **Runtime Dynamic Logs:** Ignored by Git (`*.log`) to ensure clean repository commits.
@@ -22,7 +22,8 @@ Each log record conforms to the following strict JSON contract:
 | Field | Type | Description | Example |
 |---|---|---|---|
 | `timestamp` | `string` (ISO 8601 UTC) | Exact moment the transaction completed | `"2026-10-06T11:53:49Z"` |
-| `trace_id` | `string` | Unique 8-character hex correlation identifier | `"trc-95ccc249"` |
+| `trace_id` | `string` | Unique 8-character hex correlation identifier. The same value is returned to the agent as `ServiceResult.trace_id` and is the `trace_id` field of the matching log record | `"trc-95ccc249"` |
+| `otel_trace_id` | `string` / `null` | 32-hex OpenTelemetry trace id active during the request (`null` outside a span). Links this line to log records and spans | `"6458179dc4b28d18f4c651efacebe93b"` |
 | `operation` | `string` | High-level logical action | `"create_issue"`, `"move_status"`, `"find_similar_issues"` |
 | `endpoint` | `string` | Relative Jira Cloud REST API v3 endpoint | `"/rest/api/3/issue/KAN-14/transitions"` |
 | `status_code` | `integer` | HTTP status code returned by Atlassian | `200`, `201`, `204`, `400` |

@@ -1,7 +1,7 @@
 # 🏛️ Enterprise Jira API Operational Risk & Endpoint Taxonomy (4-Tier Architecture)
 
 > **Architectural Standard:** Enterprise Agentic AI Integration  
-> **Target Framework:** Atlassian Jira Cloud REST API v3 & Model Context Protocol (FastMCP)  
+> **Target Framework:** Atlassian Jira Cloud REST API v3 & Model Context Protocol (MCP SDK)  
 > **Reference Model:** Bounded Blast Radius & Principle of Least Privilege (PoLP)  
 
 ---
@@ -50,7 +50,7 @@ To solve this, this repository establishes a **4-Tier Operational Risk Hierarchy
                                          │    (e.g., create_jira_issue, search_jira_issues)
                                          ▼
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│               FastMCP Gateway & Two-Layer Pydantic Error Shield                  │
+│               MCP SDK Gateway & Two-Layer Pydantic Error Shield                  │
 │                                                                                  │
 │   [ TIER ROUTER & BLAST RADIUS FIREWALL ]                                        │
 │   ├── 🟢 TIER 1: Read & Discovery   ──▶ Auto-Pass + Field Projection Mask         │
@@ -171,7 +171,7 @@ To solve this, this repository establishes a **4-Tier Operational Risk Hierarchy
 | **ADK Tool Choice Mode** | `Mode.AUTO` / `Mode.ANY` | `Mode.AUTO` (Guarded) | Proposal Only (`Mode.NONE` for mutation) | Out of Scope / Refusal |
 | **Pydantic Shield** | Field Projection & Fallback | Two-Layer Validation + Duplicate JQL | Dry-Run Proposal Contract | N/A (Excluded) |
 | **Audit Trace** | Client Metric (Latency) | In-Issue Comment with `TraceID` | Audit Trail + Human Approver ID | Security Audit Log (Atlassian) |
-| **FastMCP Status** | Bundled (`search_jira_issues`, `check_duplicate_issues`, `get_required_fields_meta`) | Bundled (`create_jira_issue`, `move_jira_issue_status`, `link_jira_issues`) | `request_restricted_operation` (proposal only) | **Never Exposed** (refusal via `request_restricted_operation`) |
+| **MCP Status** | Bundled (`search_jira_issues`, `get_jira_issue`, `check_duplicate_issues`, `get_required_fields_meta`) | Bundled (`create_jira_issue`, `move_jira_issue_status`, `link_jira_issues`) | `request_restricted_operation` (proposal only) | **Never Exposed** (refusal via `request_restricted_operation`) |
 
 ---
 
