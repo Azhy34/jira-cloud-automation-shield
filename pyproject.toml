@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jira-cloud-automation-shield"
 version = "1.0.0"
-description = "Two-Layer Pydantic Error Shield, FastMCP Gateway, and 4-Tier Operational Risk Firewall for Atlassian Jira Cloud REST API v3"
+description = "Two-Layer Pydantic Error Shield, MCP Gateway with Skills over MCP, and 4-Tier Operational Risk Firewall for Atlassian Jira Cloud REST API v3"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
@@ -16,7 +16,11 @@ dependencies = [
     "requests>=2.31.0",
     "pydantic>=2.5.0",
     "python-dotenv>=1.0.0",
-    "mcp>=1.0.0,<2"
+    "pyyaml>=6.0.0",
+    "mcp>=2.3.0,<3",
+    "uvicorn>=0.30.0",
+    "opentelemetry-api>=1.25.0",
+    "opentelemetry-sdk>=1.25.0"
 ]
 
 [project.optional-dependencies]
@@ -27,3 +31,6 @@ dev = [
 
 [project.scripts]
 jira-board = "controller.jira_board_cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "features"]

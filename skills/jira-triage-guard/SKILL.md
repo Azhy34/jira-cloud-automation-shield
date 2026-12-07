@@ -1,55 +1,36 @@
 ---
 name: jira-triage-guard
-description: "Intelligently triage bug reports, user feedback, and work items by detecting existing duplicates in Jira Cloud before creating new tickets. Enforces the Extract-Search-Analyze-Act workflow to prevent backlog pollution and regression oversights."
+description: "Check Jira for existing duplicates before creating a ticket: extract the key terms, run the duplicate pre-check, then comment on or link the existing issue, or create a new one. Use before creating any bug, task or story from a report, feedback or error, and whenever asked whether something is already in Jira. To plan a whole goal use jira-spec-to-backlog. To work through a goal use jira-goal-execution."
 ---
 
-# Jira Triage & Duplicate Guard Skill
+# Jira triage and duplicate guard
 
-## Overview
-This skill guides autonomous AI agents to prevent duplicate Jira ticket creation by proactively running JQL searches across recent open and resolved issues before mutating the backlog.
+Prevents backlog pollution: look for an existing ticket before opening a new one.
 
-## Core Operational Workflow
-
-```text
-[ Incoming Request / Error Report ]
-               │
-               ▼
-   1. Extract Core Signatures (Tokens, Symptoms, Module)
-               │
-               ▼
-   2. Execute Duplicate Pre-Check (`check_duplicate_issues`)
-               │
-      ┌────────┴────────┐
-      ▼                 ▼
-[ Match Found (>75%) ]  [ No Duplicate (<40%) ]
-      │                 │
-      ▼                 ▼
-Recommend Linking       Introspect Required Fields (`get_required_fields_meta`)
-or Adding Comment       and Create New Ticket (`create_jira_issue`)
+## Workflow
+```
+incoming report -> 1. extract key terms -> 2. check_duplicate_issues -> 3. act on `recommendation`
 ```
 
-### Step 1: Extract Diagnostic Tokens
-- Strip generic filler words ("the", "error", "failed", "bug", "issue").
-- Retain exact module names, endpoints, error codes (e.g. `410 Gone`, `NullPointerException`, `OAuth2`).
+### 1. Extract the key terms
+- Drop filler words ("the", "error", "failed", "bug", "issue").
+- Keep exact module names, endpoints and error codes (for example `410 Gone`, `NullPointerException`, `OAuth2`).
+- Build a short summary from them.
 
-### Step 2: Query Pre-Creation Triage Tool
-Call FastMCP tool `check_duplicate_issues`:
-```json
-{
-  "summary": "API Probing Breaking Changes Detection /search/jql",
-  "project_key": "KAN"
-}
-```
+### 2. Run the pre-check
+`check_duplicate_issues(summary="<short summary>", project_key="<KEY>")` searches open and resolved issues created in the last 90 days and returns `data.recommendation` and `data.matches`.
 
-### Step 3: Evaluate Match Confidence
-- **High Confidence (>= 0.75):** 
-  Do NOT create a duplicate ticket. Add an audit comment to the existing issue or link the request.
-- **Moderate Confidence (0.40 - 0.74):** 
-  Flag possible related tickets or historical fixes. Link issues via `link_jira_issues(link_type="Relates")`.
-- **Low Confidence (< 0.40):** 
-  Proceed with new issue creation.
+### 3. Act on the recommendation
+The server decides; do not recompute similarity yourself.
+- `LINK_DUPLICATE`: a near-identical issue exists. Do not create a ticket. Add a comment to it with `add_jira_comment`, or link with `link_jira_issues`.
+- `INVESTIGATE_SIMILAR`: related issues exist. Show them to the user. If a new ticket is still justified, create it, then link it to the closest match with `link_jira_issues(link_type="Relates")`.
+- `CREATE_NEW`: nothing similar. Continue to step 4.
+- `TRIAGE_UNAVAILABLE`: the search itself failed, so creation is blocked on purpose (fail-closed). Do not create the ticket and do not guess. Tell the user and retry later.
 
-### Step 4: Verification & Safe Creation
-Before calling `create_jira_issue`:
-1. Query `get_required_fields_meta(project_key, issue_type)` to verify all required enterprise fields.
-2. Supply required custom fields to prevent `400 Bad Request` schema errors.
+### 4. Create safely
+1. `get_required_fields_meta(project_key, issue_type)` to see the required fields of that issue type.
+2. `create_jira_issue(...)` with those fields. It repeats the duplicate check and refuses to create a likely duplicate, answering with the existing key in `hint`; follow that hint.
+
+## Rules
+- A tool answer with `ok=false` carries a `hint`: follow it, do not retry blindly.
+- Keep summaries and comments free of secrets and personal data.

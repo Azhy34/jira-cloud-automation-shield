@@ -33,7 +33,7 @@ def _shape(value: Any) -> dict:
         shape["keys"] = sorted(str(k) for k in list(value)[:20])
     elif isinstance(value, (list, tuple)) and value and isinstance(value[0], dict):
         shape["item_keys"] = sorted(str(k) for k in list(value[0])[:20])
-    elif hasattr(value, "model_fields"):  # pydantic model
+    elif hasattr(type(value), "model_fields"):  # pydantic model (read from the class: on an instance it is deprecated)
         shape["keys"] = sorted(type(value).model_fields)[:20]
     return shape
 

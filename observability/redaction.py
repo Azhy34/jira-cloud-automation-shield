@@ -33,7 +33,10 @@ _SENSITIVE_KEY = re.compile(
     r"(?:$|[_\-.])",
     re.IGNORECASE,
 )
-_SAFE_KEYS = {"max_tokens", "input_tokens", "output_tokens", "total_tokens", "token_count", "key_count"}
+# resource_key / issue_key hold a Jira work item key such as KAN-14, an identifier and not a credential;
+# without this entry the word "key" masks it and a trace line can no longer say which issue it was about
+_SAFE_KEYS = {"max_tokens", "input_tokens", "output_tokens", "total_tokens", "token_count", "key_count",
+              "resource_key", "issue_key"}
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -53,6 +56,7 @@ _SECRET_PATTERNS = [
     ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
     ("GITHUB_TOKEN", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("ATLASSIAN_API_TOKEN", re.compile(r"\bAT(?:ATT|CTT)[A-Za-z0-9_\-=]{20,}")),  # Jira/Confluence Cloud API tokens
     ("SLACK_TOKEN", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
 ]
 

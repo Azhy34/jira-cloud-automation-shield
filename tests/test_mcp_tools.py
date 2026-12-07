@@ -1,19 +1,26 @@
 """
 MCP tool pipeline tests: Tier Router, Layer 1 input guard, mandatory duplicate check,
-fail-closed creation, 10 atomic tools with Pydantic outputSchema, embedded skills SHA-256,
+fail-closed creation, 11 atomic tools with Pydantic outputSchema, Skills over MCP (SEP-2640),
 and the ServiceResult envelope (tools never raise).
 """
 
 import asyncio
 import hashlib
-import json
+import re
+from typing import Any
 
 import pytest
 import requests_mock
+from mcp.client import Client
+from mcp_types import Request, RequestParams
+from pydantic import TypeAdapter
 
 from client.jira_client import JiraCloudClient
 from conftest import BASE, issue
+from features.issue_reader import JiraIssueDetail, JiraIssueLink
+from features.task_spec import EpicSpec, Step, SubtaskSpec, TaskSpec
 from mcp_server import jira_mcp
+from shields.jira_shield import JiraDuplicateCheckResult, JiraDuplicateMatch, ServiceResult
 from shields.tier_router import Action, Tier, route
 
 SEARCH = f"{BASE}/rest/api/3/search/jql"
@@ -25,11 +32,12 @@ def test_client(monkeypatch):
     monkeypatch.setattr(jira_mcp, "get_client", lambda: JiraCloudClient(BASE, "bot@example.com", "test-token"))
 
 
-def test_ten_atomic_tools_are_registered_with_output_schema():
+def test_eleven_atomic_tools_are_registered_with_output_schema():
     tools = asyncio.run(jira_mcp.mcp.list_tools())
     names = {t.name for t in tools}
     assert names == {
         "search_jira_issues",
+        "get_jira_issue",
         "create_jira_issue",
         "update_jira_issue",
         "add_jira_comment",
@@ -46,6 +54,7 @@ def test_ten_atomic_tools_are_registered_with_output_schema():
 
 @pytest.mark.parametrize("operation, tier, action", [
     ("search_jira_issues", Tier.T1_READ, Action.ALLOW),
+    ("get_jira_issue", Tier.T1_READ, Action.ALLOW),
     ("get_jira_comments", Tier.T1_READ, Action.ALLOW),
     ("create_jira_issue", Tier.T2_GUARDED, Action.ALLOW_WITH_PREFLIGHT),
     ("update_jira_issue", Tier.T2_GUARDED, Action.ALLOW_WITH_PREFLIGHT),
@@ -156,15 +165,103 @@ def test_tools_never_raise_on_missing_credentials(monkeypatch):
     assert result.ok is False and "Missing JIRA_URL" in result.error.errorMessages[0]
 
 
-def test_embedded_skills_manifest_and_sha256_verification():
-    manifest_items = list(asyncio.run(jira_mcp.mcp.read_resource("skill://manifest")))
-    data = json.loads(manifest_items[0].content)
-    skill_names = {s["frontmatter"]["name"] for s in data["skills"]}
-    assert skill_names == {"jira-spec-to-backlog", "jira-triage-guard"}
+# ---------------------------------------------------------------------------
+# Skills over MCP (SEP-2640) as the composed server serves them
+# ---------------------------------------------------------------------------
+class RawRequest(Request[RequestParams, str]):
+    """Any request by method name, so the wire shape of skills/list can be asserted without the feature's own models."""
 
-    for skill in data["skills"]:
-        read_items = list(asyncio.run(jira_mcp.mcp.read_resource(skill["uri"])))
-        text = read_items[0].content
-        expected = next(r["digest"] for r in skill["resources"] if r["uri"] == skill["uri"])
-        actual = f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
-        assert actual == expected
+
+def _skills_list_on_the_wire() -> list[dict[str, Any]]:
+    async def go():
+        async with Client(jira_mcp.mcp) as client:
+            raw = await client.session.send_request(
+                RawRequest(method="skills/list", params=RequestParams()), TypeAdapter(dict[str, Any]))
+            files = {}
+            for skill in raw["skills"]:
+                for res in skill["resources"]:
+                    files[res["uri"]] = (await client.read_resource(res["uri"])).contents[0].text
+            return raw["skills"], files, client.server_capabilities, client.instructions
+    return asyncio.run(go())
+
+
+def test_skills_are_declared_listed_and_verifiable_over_the_protocol():
+    skills, files, capabilities, _ = _skills_list_on_the_wire()
+
+    assert capabilities.extensions == {"io.modelcontextprotocol/skills": {}}
+    assert capabilities.resources is not None
+    assert {s["frontmatter"]["name"] for s in skills} == {"jira-spec-to-backlog", "jira-triage-guard", "jira-goal-execution"}
+    for skill in skills:
+        # the last URI segment before SKILL.md is the frontmatter name
+        assert skill["uri"] == f"skill://{skill['frontmatter']['name']}/SKILL.md"
+        assert skill["uri"] in {r["uri"] for r in skill["resources"]}
+        for res in skill["resources"]:
+            served = files[res["uri"]].encode("utf-8")
+            assert res["digest"] == f"sha256:{hashlib.sha256(served).hexdigest()}"
+            assert res["size"] == len(served)
+            assert served == (jira_mcp.SKILLS_DIR / res["uri"].removeprefix("skill://")).read_bytes()
+
+
+def test_server_instructions_state_the_goal_model_and_point_only_to_served_skills():
+    skills, _, _, instructions = _skills_list_on_the_wire()
+
+    assert instructions == jira_mcp.SERVER_INSTRUCTIONS
+    assert "GOAL" in instructions and "Epic" in instructions and "TASKS" in instructions
+    served = {s["uri"] for s in skills}
+    referenced = set(re.findall(r"skill://[a-z0-9/-]+/SKILL\.md", instructions))
+    assert referenced == served, "instructions must point at every served skill and nothing else"
+
+
+def test_skills_mention_only_tools_fields_and_skills_that_exist():
+    """A renamed tool or field must fail here, not silently mislead an agent in production."""
+    skills, files, _, instructions = _skills_list_on_the_wire()
+    tools = asyncio.run(jira_mcp.mcp.list_tools())
+    known = {t.name for t in tools}
+    for t in tools:
+        known |= set(t.input_schema.get("properties", {}))
+    for model in (ServiceResult, JiraDuplicateCheckResult, JiraDuplicateMatch, JiraIssueDetail, JiraIssueLink,
+                  EpicSpec, TaskSpec, SubtaskSpec, Step):
+        known |= set(model.model_fields)
+
+    skill_names = {s["frontmatter"]["name"] for s in skills}
+    for uri, text in [(u, t) for u, t in files.items() if u.endswith(".md")] + [("instructions", instructions)]:
+        identifiers = set(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", text))
+        assert not identifiers - known, f"{uri} mentions unknown tools or fields: {sorted(identifiers - known)}"
+        mentioned_skills = set(re.findall(r"\bjira-[a-z]+(?:-[a-z]+)*\b", text))
+        assert mentioned_skills <= skill_names, f"{uri} mentions unknown skills: {sorted(mentioned_skills - skill_names)}"
+
+
+# ---------------------------------------------------------------------------
+# get_jira_issue through the whole pipeline (tier router, input guard, shared client, envelope)
+# ---------------------------------------------------------------------------
+def _call_tool(name: str, arguments: dict) -> dict:
+    async def go():
+        async with Client(jira_mcp.mcp) as client:
+            return (await client.call_tool(name, arguments)).structured_content
+    return asyncio.run(go())
+
+
+def test_get_jira_issue_returns_the_spec_and_open_blockers():
+    payload = issue("KAN-5", "Build the thing")
+    payload["fields"].update(
+        description={"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Outcome: it works"}]}]},
+        issuelinks=[{
+            "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+            "inwardIssue": {"key": "KAN-4", "fields": {"summary": "First", "status": {"name": "To Do", "statusCategory": {"key": "new"}}}},
+        }],
+    )
+    with requests_mock.Mocker() as m:
+        m.get(f"{CREATE}/KAN-5", json=payload)
+        result = _call_tool("get_jira_issue", {"issue_key": "KAN-5"})
+
+    assert result["ok"] is True and result["tier"] == "T1_READ"
+    assert result["data"]["description"] == "Outcome: it works"
+    assert result["data"]["open_blockers"] == ["KAN-4"]
+
+
+def test_get_jira_issue_rejects_a_malformed_key_before_any_network_call():
+    with requests_mock.Mocker() as m:
+        result = _call_tool("get_jira_issue", {"issue_key": "not a key"})
+        assert m.call_count == 0
+    assert result["ok"] is False and result["error"]["status_code"] == 422 and "issue_key" in result["hint"]

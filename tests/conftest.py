@@ -1,13 +1,4 @@
-"""Shared test setup: no network, no real credentials, trace log in a temp dir."""
-
-import os
-import sys
-import tempfile
-from pathlib import Path
-
-# Must run before shields.tracer is imported
-os.environ["JIRA_TRACE_LOG_DIR"] = tempfile.mkdtemp(prefix="jira_trace_")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+"""Shared fixtures: no network, no real credentials. The import path and the temp trace dir come from the root conftest.py."""
 
 import json
 

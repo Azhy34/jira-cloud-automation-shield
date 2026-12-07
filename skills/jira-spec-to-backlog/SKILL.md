@@ -1,78 +1,84 @@
 ---
 name: jira-spec-to-backlog
-description: "Decompose technical specifications, PRDs, and architecture documents into structured Jira backlogs. Creates a master Epic, decomposes atomic tasks with Definition of Done (DoD), establishes issueLink dependency graphs, attaches visual telemetry proofs, and manages boards via CLI."
+description: "Turn a big task, specification, PRD or architecture document into a Jira goal: one Epic whose description is the spec, plus 3-7 atomic child tasks with acceptance criteria and Blocks/Relates links. Use when asked to plan, decompose or break down a spec or large task into Jira, or to create an epic with tasks. To work through an existing goal use jira-goal-execution. To check for duplicates before creating a ticket use jira-triage-guard."
 ---
 
-# Jira Spec-to-Backlog Skill
+# Jira spec to backlog
 
-## Overview
-Automates the translation of unstructured requirements into production-grade Jira Software hierarchy:
-`Master Epic` ➔ `Atomic Child Tasks / Stories` ➔ `Dependency Graph (Blocks / Relates)` ➔ `Telemetry Proofs & Attachments`.
+## The model
+```
+GOAL (Epic)                      the big task; its description is the spec
+ |-- TASK  (child of the Epic)   one step, doable and checkable in 1-2 days
+ |     `-- SUBTASK (optional)    only if a task still needs splitting
+ |-- TASK  (blocked by the one above via `Blocks`)
+ `-- TASK  ...
+```
+Jira is the specification and the to-do list: the Epic says what and why, the child tasks say what to do next.
 
-## Core Decomposition Workflow
+## Workflow
 
-### 1. Identify Milestone Scope
-- Group requirements into a single cohesive functional initiative.
-- Formulate a clear Master Epic summary: `[<DOMAIN>-CORE] <Feature Title>`.
+### 1. Scope the goal
+Group the requirements into one cohesive goal. Name it `[<DOMAIN>-CORE] <Feature title>`. If the outcome or the scope is unclear, ask the user before creating anything.
 
-### 2. Create the Master Epic First
-Create the organizing container in Jira:
+### 2. Create the goal (Epic) with its `spec`
+`create_jira_issue` takes a structured `spec`; the server writes it into the description for people and for agents. It runs the duplicate check itself; if it answers that a similar goal exists, comment on that one instead (see jira-triage-guard).
+
+Arguments for a goal:
 ```json
 {
-  "project_key": "KAN",
+  "summary": "[PAY-CORE] Connect the payment provider",
   "issue_type": "Epic",
-  "summary": "[AUTH-CORE] Enterprise OAuth 2.0 Identity Gateway",
-  "description": "Master Epic for SSO and token rotation architecture."
+  "spec": {
+    "level": "epic",
+    "outcome": "The backend charges a test card through the provider and records the result",
+    "scope_in": ["provider API client", "webhook receiver"],
+    "scope_out": ["refunds"],
+    "constraints": ["secrets only from the secret store"],
+    "prior_decisions": ["REST API, not the SDK"],
+    "acceptance_criteria": ["a test charge succeeds on staging", "a failed charge is logged with its reason"]
+  }
 }
 ```
 
-### 3. Decompose Atomic Tasks (3-7 items)
-For each implementation slice:
-1. Ensure the task is independently testable within 1-2 days.
-2. Structure the description with mandatory **Acceptance Criteria (DoD)** checklist.
-3. Link the child item to the Epic via `parent_key`.
-
-### 4. Establish Horizontal Dependencies (`Issue Linking`)
-Do not leave tasks floating as a flat list:
-- Call `link_jira_issues(inward_key="TASK-A", outward_key="TASK-B", link_type="Blocks")` when Task B depends on Task A.
-- Typical engineering pipeline:
-  `Discovery / Specs` ➔ `Core Shields / Logic` ➔ `Integration & Server` ➔ `Testing & Inspector` ➔ `Public Release & Docs`
-- Use `Relates` for contextual dependencies across domains.
-
-### 5. Standardized Labels Taxonomy
-Always assign clean, standardized labels across the epic for instant JQL filtering:
-- Example: `labels = ["fastmcp", "google-ads", "distributed-tracing", "pydantic", "agentic-sdlc"]`
-- Allows stakeholders and recruiters to filter the board in one click: `project = KAN AND labels = "distributed-tracing"`.
-
-### 6. Visual Evidence & Proof Attachments (Good Board Etiquette)
-Never close verification or release tasks without attaching tangible proof:
-- **Telemetry Charts:** Attach distributed tracing waterfall diagrams (`.png`) or audit reports (`.pdf`) using `POST /rest/api/3/issue/{key}/attachments` with `X-Atlassian-Token: no-check`.
-- **Release Banners:** Attach official cover graphics (`.jpg`) to the final release/announcement ticket.
-- **Visual Icon:** Tickets with attachments display the paperclip icon (📎) and visual media previews on the Jira board.
-
-### 7. Zero-Leak Sanitization Standard
-Before posting comments, logs, or traces to public Jira boards:
-- Strictly sanitize all personal and proprietary identifiers (`operator: "[REDACTED]"`, `gcp.project_id: "demo-prod"`, customer secrets).
-- Security of credentials overrides all observability goals.
-
-### 8. Interactive Kanban Board CLI (`jira_board_cli.py`)
-Control the board directly from terminal/IDE without opening the browser:
-```bash
-# View live board columns (To Do, In Progress, Done):
-python controller/jira_board_cli.py
-
-# Move ticket with automatic transition resolution & audit comment:
-python controller/jira_board_cli.py move KAN-37 "Done"
+### 3. Decompose into 3-7 atomic tasks
+One `create_jira_issue` per task, with `issue_type="Task"`, `parent_key` = the goal key and a `spec` of level `task`:
+```json
+{
+  "summary": "Write the provider API client",
+  "issue_type": "Task",
+  "parent_key": "KAN-1",
+  "spec": {
+    "level": "task",
+    "outcome": "A tested client can create a charge and returns provider errors with their status",
+    "acceptance_criteria": ["unit tests pass", "timeouts are set on every request"],
+    "steps": [
+      {"tool": "get_jira_issue", "purpose": "Read the goal and its constraints", "expected": "ok=true and a spec of level epic"},
+      {"tool": "add_jira_comment", "purpose": "Record the result and the evidence", "expected": "ok=true"}
+    ],
+    "depends_on": []
+  }
+}
 ```
+- The task can be done and checked on its own within 1-2 days. If a step is bigger, make it two tasks.
+- `steps` name the Jira tools the work will call; the schema of `spec` lists every allowed tool. Writing code is not a step, it is what the outcome and the criteria describe. Steps are a plan, not a permission.
+- Use level `subtask` (`issue_type="Subtask"`, `parent_key` = the task) only to split one task that is still too big, and only if the project has that issue type.
+- Do not list the child tasks inside the goal: the Epic's children are the list.
 
-### 9. Review Definition of Done (DoD) Pattern
-Every task created must contain:
-```text
-Deliverables:
-• Implementation artifact or API endpoint
+### 4. Order the work with links
+Do not leave the tasks as a flat list.
+- `link_jira_issues(inward_key="KAN-A", outward_key="KAN-B", link_type="Blocks")` means KAN-A blocks KAN-B: A is the blocker and must be Done before B starts.
+- Typical pipeline: specs -> core logic -> integration -> tests -> docs and release.
+- Use `Relates` for context that is not an ordering.
 
-Acceptance Criteria (AC):
-- [ ] Automated unit tests passing in CI
-- [ ] Zero secret leaks in configuration / telemetry
-- [ ] Latency SLA benchmark verified & attached
-```
+### 5. Labels (optional)
+`create_jira_issue` has no labels parameter; add them with `update_jira_issue(labels=[...])`. Keep a short lowercase set so one JQL query can filter the goal.
+
+### 6. What good `acceptance_criteria` look like
+Each one is checkable on its own: automated tests pass; no secrets in configuration, logs or comments; a measurable check relevant to this task, with its result recorded in a comment.
+
+### 7. Hand over
+Report the goal key, the task keys in order and what blocks what. Offer to start with jira-goal-execution.
+
+## Rules
+- Never put secrets, tokens or personal data into a description or comment.
+- Creating, deleting or reconfiguring anything beyond issues, comments and links is not done here: use `request_restricted_operation`.

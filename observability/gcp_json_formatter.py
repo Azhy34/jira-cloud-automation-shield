@@ -100,8 +100,11 @@ class LocalTextFormatter(logging.Formatter):
 
 
 def setup_gcp_logging(service_name: str = DEFAULT_SERVICE, level: int = logging.INFO,
-                      json_mode: bool | None = None, register_env: bool = True) -> logging.Logger:
-    """Install the formatter on the root logger (stdout), so library logs are masked too.
+                      json_mode: bool | None = None, register_env: bool = True, stream=None) -> logging.Logger:
+    """Install the formatter on the root logger (stdout by default), so library logs are masked too.
+
+    stream: where the lines go. Pass sys.stderr for an MCP server on stdio: stdout carries the protocol there
+    and one stray line on it breaks the client.
 
     json_mode=None -> JSON on Cloud Run/GKE (K_SERVICE / KUBERNETES_SERVICE_HOST / JSON_LOGGING=1), text locally.
     register_env=True -> values of env vars named like *_KEY/*_TOKEN/*SECRET*/*PASSWORD* are masked by exact match,
@@ -121,7 +124,7 @@ def setup_gcp_logging(service_name: str = DEFAULT_SERVICE, level: int = logging.
                          or os.getenv("JSON_LOGGING", "").lower() in ("1", "true", "yes"))
     if register_env:
         register_env_secrets()
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(stream or sys.stdout)
     handler.setFormatter(GCPJsonFormatter(service_name=service_name) if json_mode else LocalTextFormatter())
     root = logging.getLogger()
     root.setLevel(level)

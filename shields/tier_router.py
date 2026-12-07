@@ -28,6 +28,7 @@ class Action(str, Enum):
 OPERATION_TIERS: Dict[str, Tier] = {
     # Exposed as MCP tools
     "search_jira_issues": Tier.T1_READ,
+    "get_jira_issue": Tier.T1_READ,
     "check_duplicate_issues": Tier.T1_READ,
     "get_required_fields_meta": Tier.T1_READ,
     "get_jira_comments": Tier.T1_READ,

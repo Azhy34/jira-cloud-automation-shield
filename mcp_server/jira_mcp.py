@@ -4,12 +4,11 @@ Every tool runs the 4-stage pipeline:
   Tier Router -> Layer 1 Pydantic Input Guard -> Pre-flight Checks (Tier 2) -> Shared Client (lifespan)
   -> Typed ServiceResult (auto-generated MCP outputSchema) -> OpenTelemetry @trace_tool & GCP JSON Logs.
 
-Embedded Agent Skills (`skills/jira-triage-guard`, `skills/jira-spec-to-backlog`) are exposed
-via `skill://manifest` (SHA-256) and `skill://{skill_name}/SKILL.md` (`resources/read`).
+Agent Skills in `skills/` are served as Skills over MCP (SEP-2640): the server declares the
+`io.modelcontextprotocol/skills` extension, answers `skills/list` / `skills/get`, and serves every
+skill file as the resource `skill://<name>/<file>` (see `features/skills_over_mcp`).
 """
 
-import hashlib
-import json
 import logging
 import os
 import sys
@@ -20,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Type
 
-import yaml
 from dotenv import load_dotenv
 from mcp.server.mcpserver import Context, MCPServer
 from opentelemetry import trace
@@ -37,6 +35,9 @@ load_dotenv(ROOT / ".env.jira")
 load_dotenv(ROOT.parent / ".env.jira")
 
 from client.jira_client import JiraApiError, JiraCloudClient
+from features.issue_reader import register_get_jira_issue
+from features.skills_over_mcp import SkillsExtension
+from features.task_spec import CreateIssueSpecInput, SpecArgument, read_spec
 from observability.gcp_json_formatter import setup_gcp_logging
 from observability.otel_setup import setup_tracing
 from observability.tracer_tool_decorator import trace_tool
@@ -44,7 +45,6 @@ from shields.jira_shield import JiraErrorResponse, ServiceResult
 from shields.tier_router import Action, route
 from shields.tool_inputs import (
     AddCommentInput,
-    CreateIssueInput,
     CreateMetaInput,
     DuplicateCheckInput,
     GetCommentsInput,
@@ -56,12 +56,21 @@ from shields.tool_inputs import (
     format_validation_hint,
 )
 
-# Stage 4 bootstrap: OTel TracerProvider; stdout JSON logs enabled in HTTP mode or when JSON_LOGGING=1
+# Stage 4 bootstrap: OTel TracerProvider. Log handlers are installed by configure_logging(), called from the
+# entry point, so importing this module (tests, other tools) never touches the process-wide logging setup.
 setup_tracing(service_name=SERVICE_NAME)
-if os.getenv("MCP_TRANSPORT", "").lower() == "http" or os.getenv("JSON_LOGGING", "").lower() in ("1", "true", "yes"):
-    setup_gcp_logging(service_name=SERVICE_NAME)
 log = logging.getLogger("jira_automation_shield")
 tracer = trace.get_tracer("jira_automation_shield", "2.0.0")
+
+
+def configure_logging(http: bool) -> None:
+    """Installs the redacting log handler for the transport this process serves.
+
+    HTTP: JSON lines on stdout, the channel Cloud Run reads. stdio: stdout carries the MCP protocol and one stray
+    line on it breaks the client, so the records go to stderr (the client keeps them in its MCP log).
+    Both modes mask the secrets found in the environment (JIRA_API_TOKEN, ...) by exact value.
+    """
+    setup_gcp_logging(service_name=SERVICE_NAME, json_mode=True if http else None, stream=None if http else sys.stderr)
 
 
 @dataclass
@@ -87,7 +96,25 @@ async def jira_lifespan(_server: MCPServer) -> AsyncIterator[JiraAppContext]:
     yield JiraAppContext(client=shared_client)
 
 
-mcp = MCPServer("jira-automation-shield", lifespan=jira_lifespan)
+# Sent to every client in the initialize result, so it stays short. It states the working model
+# (goal -> tasks) and points at the skills that explain how to plan, execute and triage.
+SERVER_INSTRUCTIONS = """\
+Jira here is the specification and the to-do list.
+Hierarchy: GOAL (an Epic, the big task) -> TASKS (its child issues) -> SUBTASKS (optional).
+The Epic's description is the spec; its child tasks are the to-do list (status = progress, 'Blocks' links = order).
+Create each level with create_jira_issue(spec=...): the spec schema lists every field and every tool a step may name.
+Read it back with get_jira_issue (field `spec`).
+Plan a goal: skill://jira-spec-to-backlog/SKILL.md
+Execute a goal: skill://jira-goal-execution/SKILL.md
+Before creating any ticket: skill://jira-triage-guard/SKILL.md
+Delete, bulk and admin operations are never run directly: use request_restricted_operation."""
+
+mcp = MCPServer(
+    "jira-automation-shield",
+    instructions=SERVER_INSTRUCTIONS,
+    lifespan=jira_lifespan,
+    extensions=[SkillsExtension(SKILLS_DIR)],
+)
 
 
 def _resolve_client(ctx: Optional[Context[JiraAppContext]] = None) -> JiraCloudClient:
@@ -109,6 +136,26 @@ def _otel_trace_id() -> Optional[str]:
     return None
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
+
+
+def _correlation(trace_id: Optional[str]) -> Dict[str, Optional[str]]:
+    """Log fields that tie a record to the id the agent received (`trace_id`) and to the OTel trace (`otel_trace_id`).
+
+    `trace_id` is the same value as ServiceResult.trace_id: the `trc-...` id of the last Jira request when there was
+    one (it is also in the trace file), otherwise the OTel id. Searching the logs for what the agent reports finds it.
+    """
+    return {"trace_id": trace_id, "otel_trace_id": _otel_trace_id()}
+
+
+def _tag_span(trace_id: Optional[str]) -> None:
+    """Puts the agent-visible id on the tool span, so the span can be found from it as well."""
+    span = trace.get_current_span()
+    if trace_id and span.is_recording():
+        span.set_attribute("jira.trace_id", trace_id)
+
+
 def _run(
     operation: str,
     input_model: Type[BaseModel],
@@ -119,31 +166,37 @@ def _run(
     started = time.perf_counter()
     decision = route(operation)
     if decision.action in (Action.STAGE_FOR_APPROVAL, Action.REJECT):
+        trace_id = _otel_trace_id()
         res = ServiceResult(
             ok=False,
             tier=decision.tier.value,
             data=decision.proposal,
             hint=decision.reason,
-            trace_id=_otel_trace_id(),
+            trace_id=trace_id,
         )
-        log.warning("jira operation blocked by tier router", extra={"tool_name": operation, "tier": decision.tier.value, "ok": False})
+        log.warning(
+            "jira operation blocked by tier router",
+            extra={"tool_name": operation, "tier": decision.tier.value, "ok": False,
+                   "latency_ms": _elapsed_ms(started), **_correlation(trace_id)},
+        )
         return res
 
     try:
         args = input_model(**raw_args)
     except ValidationError as exc:
-        latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        trace_id = _otel_trace_id()
         hint = format_validation_hint(exc)
         log.warning(
             "jira tool input validation failed",
-            extra={"tool_name": operation, "tier": decision.tier.value, "ok": False, "latency_ms": latency_ms},
+            extra={"tool_name": operation, "tier": decision.tier.value, "ok": False,
+                   "latency_ms": _elapsed_ms(started), **_correlation(trace_id)},
         )
         return ServiceResult(
             ok=False,
             tier=decision.tier.value,
             error=JiraErrorResponse(errorMessages=["Invalid tool arguments"], status_code=422),
             hint=hint,
-            trace_id=_otel_trace_id(),
+            trace_id=trace_id,
         )
 
     client: Optional[JiraCloudClient] = None
@@ -162,71 +215,19 @@ def _run(
 
     result.tier = decision.tier.value
     result.trace_id = (client.last_trace_id if client and client.last_trace_id else None) or _otel_trace_id()
-    latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    log.log(
-        logging.INFO if result.ok else logging.WARNING,
-        "jira tool completed",
-        extra={
-            "tool_name": operation,
-            "tier": result.tier,
-            "ok": result.ok,
-            "latency_ms": latency_ms,
-        },
-    )
+    _tag_span(result.trace_id)
+    fields = {"tool_name": operation, "tier": result.tier, "ok": result.ok,
+              "latency_ms": _elapsed_ms(started), **_correlation(result.trace_id)}
+    if result.ok:
+        log.info("jira tool completed", extra=fields)
+    else:
+        fields["status_code"] = result.error.status_code if result.error else None
+        log.warning("jira tool failed", extra=fields)
     return result
 
 
 # ---------------------------------------------------------------------------
-# Embedded Agent Skills (SEP-2640 Manifest + On-Demand Resources)
-# ---------------------------------------------------------------------------
-def _parse_frontmatter(markdown_text: str) -> dict:
-    if not markdown_text.startswith("---"):
-        return {}
-    parts = markdown_text.split("---", 2)
-    return (yaml.safe_load(parts[1]) or {}) if len(parts) >= 3 else {}
-
-
-@mcp.resource("skill://manifest", mime_type="application/json")
-def list_embedded_skills() -> str:
-    """Returns SEP-2640 skill catalog (frontmatter + SHA-256 digests) for skills/."""
-    entries = []
-    if SKILLS_DIR.is_dir():
-        for skill_dir in sorted(SKILLS_DIR.iterdir()):
-            skill_md = skill_dir / "SKILL.md"
-            if not (skill_dir.is_dir() and skill_md.is_file()):
-                continue
-            frontmatter = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-            files = []
-            for fp in sorted(skill_dir.rglob("*")):
-                if not fp.is_file():
-                    continue
-                raw = fp.read_text(encoding="utf-8").encode("utf-8")
-                rel = fp.relative_to(skill_dir).as_posix()
-                files.append({
-                    "uri": f"skill://{skill_dir.name}/{rel}",
-                    "digest": f"sha256:{hashlib.sha256(raw).hexdigest()}",
-                    "size": len(raw),
-                })
-            entries.append({
-                "uri": f"skill://{skill_dir.name}/SKILL.md",
-                "frontmatter": frontmatter,
-                "resources": files,
-            })
-    return json.dumps({"skills": entries}, ensure_ascii=False, indent=2)
-
-
-@mcp.resource("skill://{skill_name}/SKILL.md", mime_type="text/markdown")
-def read_embedded_skill(skill_name: str) -> str:
-    """Loads SKILL.md on demand with path traversal protection."""
-    root = SKILLS_DIR.resolve()
-    target = (root / skill_name / "SKILL.md").resolve()
-    if root not in target.parents or not target.is_file():
-        raise ValueError(f"Unknown skill: {skill_name}")
-    return target.read_text(encoding="utf-8")
-
-
-# ---------------------------------------------------------------------------
-# 10 Atomic Jira MCP Tools (Structured ServiceResult + @trace_tool)
+# 11 Atomic Jira MCP Tools (Structured ServiceResult + @trace_tool)
 # ---------------------------------------------------------------------------
 @mcp.tool()
 @trace_tool(log_args={"max_results"}, log_result=False)
@@ -257,14 +258,19 @@ def search_jira_issues(
 @trace_tool(log_args={"project_key", "issue_type", "parent_key"}, log_result=False)
 def create_jira_issue(
     summary: str,
-    description: str,
+    description: str = "",
     project_key: str = "KAN",
     issue_type: str = "Task",
     parent_key: Optional[str] = None,
+    spec: SpecArgument = None,
     ctx: Optional[Context[JiraAppContext]] = None,
 ) -> ServiceResult:
-    """Create an issue with an ADF description after mandatory fail-closed duplicate triage."""
-    def action(args: CreateIssueInput, client: JiraCloudClient):
+    """Create an Epic (goal), Task or Subtask after mandatory fail-closed duplicate triage.
+
+    Pass `spec` so the issue carries a structured spec: level 'epic' with issue_type 'Epic' (no parent_key);
+    level 'task' with issue_type 'Task' and parent_key = the Epic; level 'subtask' with issue_type 'Subtask' and
+    parent_key = the task. The spec lists outcome, acceptance_criteria and the steps (tools) the work will take."""
+    def action(args: CreateIssueSpecInput, client: JiraCloudClient):
         with tracer.start_as_current_span("jira_duplicate_triage"):
             triage = client.find_similar_issues(args.summary, args.project_key)
         if triage.recommendation == "TRIAGE_UNAVAILABLE":
@@ -285,20 +291,21 @@ def create_jira_issue(
             created = client.create_issue(
                 project_key=args.project_key,
                 summary=args.summary,
-                description_text=args.description,
+                description_text=args.description_for_jira(),
                 issue_type=args.issue_type,
                 parent_key=args.parent_key,
             )
         return {"key": created.key, "id": created.id, "similar": [m.model_dump() for m in triage.matches]}
     return _run(
         "create_jira_issue",
-        CreateIssueInput,
+        CreateIssueSpecInput,
         {
             "summary": summary,
             "description": description,
             "project_key": project_key,
             "issue_type": issue_type,
             "parent_key": parent_key,
+            "spec": spec,
         },
         action,
         ctx,
@@ -464,6 +471,9 @@ def link_jira_issues(
     )
 
 
+register_get_jira_issue(mcp, _run, read_spec)  # feature: features/issue_reader (read_spec comes from features/task_spec)
+
+
 @mcp.tool()
 @trace_tool(log_args={"operation"}, log_result=False)
 def request_restricted_operation(
@@ -471,14 +481,21 @@ def request_restricted_operation(
     arguments: Optional[Dict[str, Any]] = None,
 ) -> ServiceResult:
     """Stages Tier 3 operations for human approval and refuses Tier 4 / unknown operations."""
+    started = time.perf_counter()
+    trace_id = _otel_trace_id()
     try:
         args = RestrictedOperationInput(operation=operation, arguments=arguments or {})
     except ValidationError as exc:
+        log.warning(
+            "jira tool input validation failed",
+            extra={"tool_name": "request_restricted_operation", "ok": False,
+                   "latency_ms": _elapsed_ms(started), **_correlation(trace_id)},
+        )
         return ServiceResult(
             ok=False,
             error=JiraErrorResponse(errorMessages=["Invalid tool arguments"], status_code=422),
             hint=format_validation_hint(exc),
-            trace_id=_otel_trace_id(),
+            trace_id=trace_id,
         )
     decision = route(args.operation, args.arguments)
     if decision.action in (Action.ALLOW, Action.ALLOW_WITH_PREFLIGHT):
@@ -487,22 +504,24 @@ def request_restricted_operation(
         hint = decision.reason
     log.warning(
         "restricted jira operation requested",
-        extra={"tool_name": "request_restricted_operation", "operation": args.operation, "tier": decision.tier.value},
+        extra={"tool_name": "request_restricted_operation", "operation": args.operation, "tier": decision.tier.value,
+               "ok": False, "latency_ms": _elapsed_ms(started), **_correlation(trace_id)},
     )
     return ServiceResult(
         ok=False,
         tier=decision.tier.value,
         data=decision.proposal,
         hint=hint,
-        trace_id=_otel_trace_id(),
+        trace_id=trace_id,
     )
 
 
 if __name__ == "__main__":
-    if "--http" in sys.argv or os.getenv("MCP_TRANSPORT", "").lower() == "http":
+    http = "--http" in sys.argv or os.getenv("MCP_TRANSPORT", "").lower() == "http"
+    configure_logging(http)
+    if http:
         import uvicorn
 
-        setup_gcp_logging(service_name=SERVICE_NAME)
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         uvicorn.run(
             app,

@@ -52,14 +52,46 @@ class JiraApiError(Exception):
         return self.error.status_code
 
 
-def _adf_to_text(node: Any) -> str:
+def adf_to_text(node: Any) -> str:
     """Flattens an Atlassian Document Format node into plain text."""
     if not isinstance(node, dict):
         return ""
-    text = node.get("text", "") + "".join(_adf_to_text(child) for child in node.get("content", []))
-    if node.get("type") in {"paragraph", "heading", "listItem", "codeBlock"}:
+    if node.get("type") == "hardBreak":
+        return "\n"
+    text = node.get("text", "") + "".join(adf_to_text(child) for child in node.get("content", []))
+    if node.get("type") in {"paragraph", "heading", "listItem", "taskItem", "codeBlock"}:
         text += "\n"
     return text
+
+
+def text_to_adf(text: Optional[str]) -> Dict[str, Any]:
+    """Plain text -> ADF document: one paragraph per non-empty line, and lines between ``` fences become a code block.
+
+    A single paragraph holding the whole text shows up in Jira as one blob; this keeps lists and the machine-readable
+    spec block readable. adf_to_text reads the result back to the same lines (fences aside).
+    """
+    def paragraph(line: str) -> Dict[str, Any]:
+        return {"type": "paragraph", "content": [{"type": "text", "text": line}]}
+
+    def code_block(lines: List[str]) -> Dict[str, Any]:
+        return {"type": "codeBlock", "content": [{"type": "text", "text": "\n".join(lines) or " "}]}
+
+    content: List[Dict[str, Any]] = []
+    code: Optional[List[str]] = None
+    for line in (text or "").splitlines():
+        if line.strip() == "```":
+            if code is None:
+                code = []
+            else:
+                content.append(code_block(code))
+                code = None
+        elif code is not None:
+            code.append(line)
+        elif line.strip():
+            content.append(paragraph(line))
+    if code is not None:  # an unclosed fence still keeps its text
+        content.append(code_block(code))
+    return {"type": "doc", "version": 1, "content": content or [paragraph(" ")]}
 
 
 def _parse_error(resp: requests.Response) -> JiraErrorResponse:
@@ -170,6 +202,11 @@ class JiraCloudClient:
                 break
         return JiraSearchResponse(issues=issues[:max_results], isLast=is_last, nextPageToken=None if is_last else token)
 
+    def get_json(self, path: str, operation: str, resource_key: Optional[str] = None,
+                 params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Traced GET of any Jira REST path, returned as parsed JSON. For read-only features that shape the reply themselves."""
+        return self._request("GET", path, operation, resource_key=resource_key, params=params).json()
+
     def get_issue_comments(self, issue_key: str, max_results: int = 50) -> List[JiraComment]:
         """Returns issue comments as plain text — bug fixes usually live there."""
         data = self._request(
@@ -181,7 +218,7 @@ class JiraCloudClient:
                 id=c["id"],
                 author=(c.get("author") or {}).get("displayName"),
                 created=c.get("created"),
-                text=_adf_to_text(c.get("body")).strip(),
+                text=adf_to_text(c.get("body")).strip(),
             )
             for c in data.get("comments", [])
         ]
@@ -199,11 +236,7 @@ class JiraCloudClient:
             "fields": {
                 "project": {"key": project_key},
                 "summary": summary,
-                "description": {
-                    "type": "doc",
-                    "version": 1,
-                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": description_text or " "}]}]
-                },
+                "description": text_to_adf(description_text),
                 "issuetype": {"name": issue_type}
             }
         }
@@ -230,11 +263,7 @@ class JiraCloudClient:
         if summary is not None:
             fields["summary"] = summary
         if description_text is not None:
-            fields["description"] = {
-                "type": "doc",
-                "version": 1,
-                "content": [{"type": "paragraph", "content": [{"type": "text", "text": description_text or " "}]}],
-            }
+            fields["description"] = text_to_adf(description_text)
         if labels is not None:
             fields["labels"] = labels
         if not fields:
